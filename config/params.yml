@@ -1,0 +1,18 @@
+safety_checker:
+  ros__parameters:
+    # Clustering Parameters
+    # Distance threshold between points to be considered
+    # part of the same cluster [m]
+    cluster_tolerance: 0.25
+    min_cluster_size: 15
+    max_cluster_size: 5000
+
+    # Downsampling voxel size [m]
+    voxel_leaf_size: 0.1
+
+    # Obstacle detection angle around moving direction [deg]
+    path_angle_deg: 10.0
+
+    # height threshold [m]
+    z_min: 0.0
+    z_max: 1.5
