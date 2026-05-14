@@ -4,7 +4,7 @@ safety_checker:
     # Distance threshold between points to be considered
     # part of the same cluster [m]
     max_detection_range: 5.0
-    score_zero_distance: 0.8
+    score_zero_distance: 0.3
     score_decay_start_distance: 2.0
 
 

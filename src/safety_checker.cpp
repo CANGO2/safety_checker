@@ -4,7 +4,7 @@
 #include <algorithm>
 
 #include "rclcpp/rclcpp.hpp"
-#include "std_msgs/msg/float32.hpp"
+#include "std_msgs/msg/float32_multi_array.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "cango_msgs/msg/robot_control.hpp"
 
@@ -40,11 +40,8 @@ public:
     z_min_ = this->get_parameter("z_min").as_double();
     z_max_ = this->get_parameter("z_max").as_double();
     max_detection_range_ = this->get_parameter("max_detection_range").as_double();
-    score_zero_distance_ =
-        this->get_parameter("score_zero_distance").as_double();
-
-    score_decay_start_distance_ =
-        this->get_parameter("score_decay_start_distance").as_double();
+    score_zero_distance_ = this->get_parameter("score_zero_distance").as_double();
+    score_decay_start_distance_ = this->get_parameter("score_decay_start_distance").as_double();
 
     control_sub_ = this->create_subscription<cango_msgs::msg::RobotControl>(
         "/hand2master", 10,
@@ -54,16 +51,44 @@ public:
         "/points_raw", 10,
         std::bind(&ObstacleSafetyNode::lidar_callback, this, std::placeholders::_1));
 
-    safety_pub_ = this->create_publisher<std_msgs::msg::Float32>("/obs_distance", 10);
-    colored_cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/processed_points", 10);
+    safety_pub_ =
+        this->create_publisher<std_msgs::msg::Float32MultiArray>("/obs_distance", 10);
 
-    RCLCPP_INFO(this->get_logger(), "Obstacle Safety Node started without marker.");
+    colored_cloud_pub_ =
+        this->create_publisher<sensor_msgs::msg::PointCloud2>("/processed_points", 10);
+
+    RCLCPP_INFO(this->get_logger(), "Obstacle Safety Node started.");
   }
 
 private:
   void control_callback(const cango_msgs::msg::RobotControl::SharedPtr msg)
   {
     last_control_ = *msg;
+
+    const double vx = last_control_.linear_speed;
+    const double vy = -last_control_.side_speed;
+    const double wz = last_control_.ang_speed;
+    const double threshold = 0.01;
+
+    // 직진/후진/좌우/회전 중 하나라도 조종 중이면 true
+    command_active_ =
+        std::abs(vx) > threshold ||
+        std::abs(vy) > threshold ||
+        std::abs(wz) > threshold;
+
+    if (vx < -threshold)
+    {
+      is_reversing_ = true;
+      return;
+    }
+
+    is_reversing_ = false;
+
+    if (std::abs(vx) > threshold || std::abs(vy) > threshold)
+    {
+      last_move_theta_ = std::atan2(vy, vx);
+      has_last_move_theta_ = true;
+    }
   }
 
   void lidar_callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
@@ -72,7 +97,26 @@ private:
     pcl::fromROSMsg(*msg, *raw_cloud);
 
     if (raw_cloud->empty())
+    {
+      publish_score(1.0, 0.0f);
       return;
+    }
+
+    float side_hint = compute_side_hint(raw_cloud);
+
+    // 후진 중이면 장애물 상관없이 전진 제한 점수는 0.5
+    // 좌우 회피 힌트는 의미 없으므로 0.0
+    if (last_control_.linear_speed < -0.01 || is_reversing_)
+    {
+      publish_fixed_score(0.5f, 0.0f);
+      return;
+    }
+
+    if (!has_last_move_theta_)
+    {
+      publish_score(1.0, side_hint);
+      return;
+    }
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr range_filtered_cloud(new pcl::PointCloud<pcl::PointXYZ>);
 
@@ -93,7 +137,7 @@ private:
 
     if (range_filtered_cloud->empty())
     {
-      publish_score(999.0);
+      publish_score(1.0, side_hint);
       return;
     }
 
@@ -105,7 +149,7 @@ private:
 
     if (filtered_cloud->empty())
     {
-      publish_score(999.0);
+      publish_score(1.0, side_hint);
       return;
     }
 
@@ -122,29 +166,28 @@ private:
     ec.extract(cluster_indices);
 
     pcl::PointCloud<pcl::PointXYZRGB>::Ptr colored_cloud(new pcl::PointCloud<pcl::PointXYZRGB>);
+
     double min_dist = 999.0;
 
-    double vx = last_control_.linear_speed;
-    double vy = -last_control_.side_speed;
-    double move_theta = std::atan2(vy, vx);
-
-    bool is_moving = (std::abs(vx) > 0.01 || std::abs(vy) > 0.01);
-
-    double path_angle_rad = path_angle_deg_ * M_PI / 180.0;
+    const double move_theta = last_move_theta_;
+    const double path_angle_rad = path_angle_deg_ * M_PI / 180.0;
 
     for (const auto &indices : cluster_indices)
     {
       Eigen::Vector4f centroid;
       pcl::compute3DCentroid(*filtered_cloud, indices, centroid);
 
-      double dist = std::sqrt(centroid[0] * centroid[0] + centroid[1] * centroid[1]);
+      double dist = std::sqrt(
+          centroid[0] * centroid[0] +
+          centroid[1] * centroid[1]);
+
       double obj_theta = std::atan2(centroid[1], centroid[0]);
 
       double angle_diff = std::abs(
           std::atan2(std::sin(obj_theta - move_theta),
                      std::cos(obj_theta - move_theta)));
 
-      bool in_path = (is_moving && angle_diff < path_angle_rad);
+      bool in_path = angle_diff < path_angle_rad;
 
       if (in_path && dist < min_dist)
       {
@@ -174,8 +217,8 @@ private:
         colored_cloud->points.push_back(p);
       }
     }
-    if(!is_moving){publish_score(0.0);}
-    else {publish_score(min_dist);}
+
+    publish_score(min_dist, side_hint);
 
     sensor_msgs::msg::PointCloud2 out_cloud_msg;
     pcl::toROSMsg(*colored_cloud, out_cloud_msg);
@@ -183,18 +226,120 @@ private:
     colored_cloud_pub_->publish(out_cloud_msg);
   }
 
-  void publish_score(double dist)
+  float compute_side_hint(const pcl::PointCloud<pcl::PointXYZ>::Ptr &cloud)
   {
-    auto msg = std_msgs::msg::Float32();
+    // 조종 입력이 없으면 자동 방향정렬 힌트 안 보냄
+    if (!command_active_)
+      return 0.0f;
+
+    const double side_check_dist = 0.5;
+    const double side_check_dist_sq = side_check_dist * side_check_dist;
+
+    bool right_obstacle = false;
+    bool left_obstacle = false;
+
+    double min_right_dist = 999.0;
+    double min_left_dist = 999.0;
+
+    for (const auto &p : cloud->points)
+    {
+      if (p.z < z_min_ || p.z > z_max_)
+        continue;
+
+      double dist_sq = p.x * p.x + p.y * p.y;
+
+      if (dist_sq > side_check_dist_sq)
+        continue;
+
+      double dist = std::sqrt(dist_sq);
+
+      // 로봇 전방 x축 기준.
+      // 오른쪽을 +각도, 왼쪽을 -각도로 보기 위해 -y 사용.
+      double angle_deg = std::atan2(-p.y, p.x) * 180.0 / M_PI;
+
+      // 오른쪽 20도 ~ 120도
+      if (angle_deg >= 20.0 && angle_deg <= 120.0)
+      {
+        right_obstacle = true;
+        min_right_dist = std::min(min_right_dist, dist);
+      }
+
+      // 왼쪽 -20도 ~ -120도
+      if (angle_deg <= -20.0 && angle_deg >= -120.0)
+      {
+        left_obstacle = true;
+        min_left_dist = std::min(min_left_dist, dist);
+      }
+    }
+
+    if (right_obstacle && left_obstacle)
+    {
+      if (min_right_dist < min_left_dist)
+        return -0.2f;  // 오른쪽이 더 가까움 → 왼쪽으로 회피
+
+      if (min_left_dist < min_right_dist)
+        return 0.2f;   // 왼쪽이 더 가까움 → 오른쪽으로 회피
+
+      return 0.0f;
+    }
+
+    if (right_obstacle)
+      return -0.2f;
+
+    if (left_obstacle)
+      return 0.2f;
+
+    return 0.0f;
+  }
+
+  void publish_score(double dist, float side_hint)
+  {
+    float score = 1.0f;
 
     if (dist >= max_detection_range_)
-      msg.data = 1.0f;
+    {
+      score = 1.0f;
+    }
     else if (dist <= score_zero_distance_)
-      msg.data = 0.0f;
-    else if (dist >= score_decay_start_distance_)
-      msg.data = 1.0f;
+    {
+      score = 0.0f;
+    }
     else
-      msg.data = static_cast<float>((dist - score_zero_distance_) / (score_decay_start_distance_ - score_zero_distance_));
+    {
+      double total_range = score_decay_start_distance_ - score_zero_distance_;
+
+      double half_point =
+          score_zero_distance_ + total_range * 0.5;
+
+      double quarter_point =
+          score_zero_distance_ + total_range * 0.25;
+
+      if (dist >= half_point)
+      {
+        score = 0.8f;
+      }
+      else if (dist >= quarter_point)
+      {
+        score = 0.5f;
+      }
+      else
+      {
+        score = static_cast<float>(
+            0.5 * (dist - score_zero_distance_) /
+            (quarter_point - score_zero_distance_));
+      }
+    }
+
+    publish_fixed_score(score, side_hint);
+  }
+
+  void publish_fixed_score(float score, float side_hint)
+  {
+    auto msg = std_msgs::msg::Float32MultiArray();
+
+    msg.data.clear();
+    msg.data.push_back(score);
+    msg.data.push_back(side_hint);
 
     safety_pub_->publish(msg);
   }
@@ -202,7 +347,7 @@ private:
   rclcpp::Subscription<cango_msgs::msg::RobotControl>::SharedPtr control_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_sub_;
 
-  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr safety_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr safety_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr colored_cloud_pub_;
 
   cango_msgs::msg::RobotControl last_control_;
@@ -217,6 +362,13 @@ private:
   double max_detection_range_;
   double score_zero_distance_;
   double score_decay_start_distance_;
+
+  double last_move_theta_ = 0.0;
+  bool has_last_move_theta_ = false;
+  bool is_reversing_ = false;
+
+  // 사용자가 조종 중일 때만 side_hint 허용
+  bool command_active_ = false;
 };
 
 int main(int argc, char **argv)
