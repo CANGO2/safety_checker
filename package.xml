@@ -19,6 +19,7 @@ schematypens="http://www.w3.org/2001/XMLSchema"?>
 
   <!-- ROS2 Dependencies -->
   <depend>rclcpp</depend>
+  <depend>rclcpp_components</depend>
   <depend>std_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>visualization_msgs</depend>

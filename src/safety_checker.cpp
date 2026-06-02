@@ -7,6 +7,9 @@
 #include "std_msgs/msg/float32_multi_array.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "cango_msgs/msg/robot_control.hpp"
+#ifdef SAFETY_CHECKER_COMPOSITION_BUILD
+#include "rclcpp_components/register_node_macro.hpp"
+#endif
 
 // PCL
 #include <pcl_conversions/pcl_conversions.h>
@@ -19,7 +22,8 @@
 class ObstacleSafetyNode : public rclcpp::Node
 {
 public:
-  ObstacleSafetyNode() : Node("obstacle_safety_node")
+  explicit ObstacleSafetyNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
+      : Node("obstacle_safety_node", options)
   {
     this->declare_parameter("cluster_tolerance", 0.25);
     this->declare_parameter("min_cluster_size", 15);
@@ -371,6 +375,7 @@ private:
   bool command_active_ = false;
 };
 
+#ifndef SAFETY_CHECKER_COMPOSITION_BUILD
 int main(int argc, char **argv)
 {
   rclcpp::init(argc, argv);
@@ -378,3 +383,8 @@ int main(int argc, char **argv)
   rclcpp::shutdown();
   return 0;
 }
+#endif
+
+#ifdef SAFETY_CHECKER_COMPOSITION_BUILD
+RCLCPP_COMPONENTS_REGISTER_NODE(ObstacleSafetyNode)
+#endif
